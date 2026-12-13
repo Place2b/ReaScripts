@@ -69,7 +69,6 @@ local function decode(text)
     result.settings.language_set=db.settings.language_set==true
     result.settings.language=(result.settings.language_set and db.settings.language=='ru') and 'ru' or 'en'
     result.settings.match_tempo=db.settings.match_tempo~=false
-    result.settings.repitch=db.settings.repitch==true
     result.settings.stems_bus_fx=db.settings.stems_bus_fx~=false
     result.settings.stems_delete_old=db.settings.stems_delete_old==true
     result.settings.sync_preview=db.settings.sync_preview~=false
@@ -88,6 +87,7 @@ local function decode(text)
       end
     end
     result.settings.wave_color_mode=db.settings.wave_color_mode=='amplitude' and 'amplitude' or 'spectral'
+    result.settings.row_zoom=type(db.settings.row_zoom)=='number' and math.max(1,math.min(3,db.settings.row_zoom)) or 1
     result.settings.table_revision=number(db.settings.table_revision,1000000)
     result.settings.columns={}
     if type(db.settings.columns)=='table' then

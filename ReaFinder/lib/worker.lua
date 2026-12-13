@@ -7,6 +7,7 @@ local Wave=dofile(here..'wave.lua')
 local C=dofile(here..'core.lua')
 local json=dofile(here..'json.lua')
 local Platform=dofile(here..'platform.lua')
+local Fix=dofile(here..'template_fix.lua')
 -- Writes 'NN Name.RTrackTemplate' for every track that is not excluded. A folder track takes
 -- its children along. Folder depth is closed at the end, sends from tracks outside the new
 -- template are dropped, relative media paths become absolute. Files are written under a
@@ -47,6 +48,7 @@ local function split_templates(r,job,excluded)
           if s and s>=n and s<=last then return '\n'..space..'AUXRECV '..(s-n)..rest end
           return ''
         end)
+        text=Fix.restore(text,job.fixes)
         text=text:gsub('FILE "([^"\r\n]+)"',function(media) return 'FILE "'..absolute(media)..'"' end)
         parts[#parts+1]=text
       end
@@ -61,6 +63,8 @@ local function split_templates(r,job,excluded)
   return written,staged
 end
 -- All files of one job in the output folder carry 'stem_<id>' until they are published.
+-- Stems whose peak stays below this (-60 dBFS) are not kept (1.12.7).
+local SILENT_PEAK=.001
 local function job_files(r,folder,id)
   local out,n={},0
   r.EnumerateFiles(folder,-1)
@@ -142,6 +146,65 @@ function W.run(path,done,opts)
     assert(os.rename(job.folder..'/result.json.tmp',job.folder..'/result.json'))
   end
   local function cancelled() return P.exists(job.folder..'/cancel') end
+  -- Stage of the job for the status bar of ReaFinder: <job>/progress.json.
+  local function progress(stage,done,total,name)
+    C.save(job.folder..'/progress.json',{stage=stage,done=done,total=total,name=name})
+  end
+  local offline_fx={}
+  -- Waveform of a rendered file. The native peak analysis runs on the root stack in step()
+  -- (yield {analyze=path}); a pure-Lua fallback yields between blocks. REAPER keeps drawing
+  -- between files and blocks instead of freezing until every stem is analysed.
+  local function analyse(path,what)
+    assert(not cancelled(),'Cancelled')
+    local state=coroutine.yield({analyze=path})
+    assert(type(state)=='table' and state.co,'Cannot analyze '..what..': '..tostring(type(state)=='table' and state.error))
+    while coroutine.status(state.co)~='dead' do
+      assert(not cancelled(),'Cancelled')
+      local analysed,why=coroutine.resume(state.co)
+      assert(analysed,'Cannot analyze '..what..': '..tostring(why))
+      if coroutine.status(state.co)~='dead' then coroutine.yield(0) end
+    end
+    return state.output
+  end
+  -- Save only the job's own project to its scratch file. Before the render project exists
+  -- (early cancel or changed template) nothing is saved: project 0 is the user's project.
+  local function save_own()
+    if own and r.ValidatePtr(own,'ReaProject*') and (not opts.in_tab or (own~=previous and r.EnumProjects(-1)==own)) then
+      r.Main_SaveProjectEx(own,job.folder..'/worker-final.rpp',8)
+    end
+  end
+  local function tab_log(text)
+    local f=io.open(job.folder..'/tab.log','ab');if f then f:write(os.date('%H:%M:%S ')..text..'\n');f:close() end
+  end
+  -- Tab mode: unload the render project (an empty one is clean, so no save question), close its
+  -- tab, go back to the user's project. The close runs only when the active tab is ours, it is
+  -- not the tab that was active before, and it has no unsaved changes; otherwise the tab stays
+  -- open. The user's tabs are never closed. Runs once: right after a stem render (1.12.13,
+  -- peaks are analysed from the files with the tab already closed) or in finish().
+  local tab_handled=false
+  local function close_render_tab()
+    if tab_handled then return end
+    tab_handled=true
+    save_own()
+    local closed=false
+    if own and own~=previous and r.ValidatePtr(own,'ReaProject*') then
+      r.SelectProjectInstance(own)
+      -- The empty project replaces only our own tab: checked before, never after.
+      if empty_path and r.EnumProjects(-1)==own then r.Main_openProject('noprompt:'..empty_path) end
+      local active=r.EnumProjects(-1)
+      local dirty=r.IsProjectDirty and r.IsProjectDirty(own) or 0
+      local close_name=r.kbd_getTextFromCmd and r.kbd_getTextFromCmd(40860,0) or ''
+      local is_close=close_name:lower():find('close',1,true) and close_name:lower():find('tab',1,true)
+        and not close_name:lower():find('all',1,true)
+      tab_log(('close check: active_is_own=%s dirty=%s action=%q'):format(tostring(active==own),tostring(dirty),close_name))
+      if active==own and dirty==0 and is_close then
+        r.Main_OnCommand(40860,0) -- Close current project tab
+        closed=not r.ValidatePtr(own,'ReaProject*')
+      end
+    end
+    tab_log('tab closed: '..tostring(closed))
+    if previous and r.ValidatePtr(previous,'ReaProject*') then r.SelectProjectInstance(previous) end
+  end
   -- The job body runs in a coroutine: it yields once after start, so REAPER finishes its own
   -- startup first. No render delay and no waiting before the render.
   local function body()
@@ -200,31 +263,56 @@ function W.run(path,done,opts)
       local source=job.path
       local original=C.read(source)
       if original then
-        local relinked=0
-        local resolved=original:gsub('FILE "([^"\r\n]+)"',function(media)
-          if P.exists(media) then return 'FILE "'..media..'"' end
+        -- Media is relinked where possible; missing media, plugins and track icons are
+        -- replaced in the scratch copy, so REAPER asks nothing while loading (template_fix).
+        local function resolve_media(media)
+          if P.exists(media) then return media end
           local relative=not media:match('^/') and not media:match('^%a:[/\\]')
           if relative then
             local parent=job.path:match('^(.*[/\\])')
             local candidate=parent and parent..media:gsub('\\','/')
-            if candidate and P.exists(candidate) then
-              relinked=relinked+1
-              return 'FILE "'..candidate..'"'
-            end
+            if candidate and P.exists(candidate) then return candidate end
           end
           local suffix=media:gsub('\\','/'):match('/TrackTemplates/(.+)$')
           local candidate=suffix and job.resource..'/TrackTemplates/'..suffix
-          if candidate and P.exists(candidate) then
-            relinked=relinked+1
-            return 'FILE "'..candidate..'"'
-          end
-          return 'FILE "'..media..'"'
-        end)
-        if relinked>0 then
-          source=job.folder..'/source-relinked.RTrackTemplate'
-          local copy=assert(io.open(source,'wb'));copy:write(resolved);copy:close()
+          if candidate and P.exists(candidate) then return candidate end
+          return nil
+        end
+        local resource=r.GetResourcePath()
+        local icon_source=here..'../Images/RF_tree_file.png'
+        -- 1.12.10: REAPER asks about missing media and plugins again (the user wants to see
+        -- them); only missing track icons are replaced silently. Set both to true for no questions.
+        local prepared,fixes=Fix.prepare(original,{
+          fix_media=false,fix_fx=false,
+          resolve_media=resolve_media,
+          icon_exists=function(path)
+            if P.exists(path) then return true end
+            return P.exists(Platform.join(resource,'Data/track_icons/'..path))
+          end,
+          installed=Fix.installed_fx(r),
+          js_exists=function(path)
+            local base=Platform.join(resource,'Effects/'..path)
+            return P.exists(base) or P.exists(base..'.jsfx')
+          end,
+          placeholder_media=function(n)
+            local path=Platform.join(job.folder,('missing_media_%d.wav'):format(n))
+            Fix.write_silence(path)
+            return path
+          end,
+          placeholder_icon=function(n)
+            local path=Platform.join(job.folder,('missing_icon_%d.png'):format(n))
+            local from=io.open(icon_source,'rb')
+            local bytes=from and from:read('a');if from then from:close() end
+            local to=bytes and io.open(path,'wb');if to then to:write(bytes);to:close() end
+            return path
+          end})
+        job.fixes=fixes
+        if prepared~=original then
+          source=job.folder..'/source-prepared.RTrackTemplate'
+          local copy=assert(io.open(source,'wb'));copy:write(prepared);copy:close()
         end
       end
+      progress('load',0,0)
       r.Main_openProject(source)
     end
     assert(r.CountTracks(0)>0,'Template contains no tracks')
@@ -284,9 +372,10 @@ function W.run(path,done,opts)
     for n=0,r.CountTracks(0)-1 do
       local tr=r.GetTrack(0,n);r.SetMediaTrackInfo_Value(tr,'I_RECARM',0)
       for send=r.GetTrackNumSends(tr,1)-1,0,-1 do r.RemoveTrackSend(tr,1,send) end
+      -- A plugin that failed to load is reported after the batch; the render goes on.
       for fx=0,r.TrackFX_GetCount(tr)-1 do
         local available,name=r.TrackFX_GetNamedConfigParm(tr,fx,'fx_name')
-        assert(not (available and name:find('!!!',1,true)),'Missing plugin: '..tostring(name))
+        if available and name:find('!!!',1,true) then offline_fx[#offline_fx+1]=(name:gsub('!!!',''):match('^%s*(.-)%s*$')) end
       end
     end
     -- One native master+selected-stems job; master and stems share bounds and sample rate.
@@ -330,9 +419,22 @@ function W.run(path,done,opts)
     -- Render exactly this project, even if REAPER switched the active tab meanwhile.
     r.SelectProjectInstance(own)
     assert(r.EnumProjects(-1)==own,'Worker project is not active')
+    progress('render',0,0)
     r.Main_OnCommand(42230,0) -- File: Render project with recent settings, auto-close.
-    assert(not cancelled(),'Cancelled')
     if job.stems then
+      -- The render project is needed no more: folder flags are read now, the tab closes, and
+      -- the peaks are analysed from the rendered files.
+      local is_folder={}
+      for n=1,#track_names do
+        local stem_track=r.GetTrack(0,track_index[n]-1)
+        is_folder[n]=stem_track~=nil and r.GetMediaTrackInfo_Value(stem_track,'I_FOLDERDEPTH')==1
+      end
+      if opts.in_tab then
+        close_render_tab()
+        -- 1.12.14: ReaFinder starts the next job now; this one goes on with its peaks.
+        C.save(job.folder..'/rendered.json',{rendered=os.time()})
+      end
+      assert(not cancelled(),'Cancelled')
       local stems={}
       local silent_count=0
       local produced={}
@@ -372,39 +474,33 @@ function W.run(path,done,opts)
         assert(src,('Stem %d/%d produced no audio file: %s'):format(n,#track_names,target))
         local length=r.GetMediaSourceLength(src);r.PCM_Source_Destroy(src)
         assert(length>0,('Stem %d/%d is empty: %s'):format(n,#track_names,target))
-        local analyzer=Wave.analyzer(r,rendered)
-        while coroutine.status(analyzer.co)~='dead' do
-          assert(not cancelled(),'Cancelled')
-          local analysed,why=coroutine.resume(analyzer.co)
-          assert(analysed,'Cannot analyze stem '..n..': '..tostring(why))
-        end
-        local shape=assert(analyzer.output,'No waveform from stem '..n)
+        progress('peaks',n-1,#track_names+(job.combined and 1 or 0),track_names[n])
+        local shape=assert(analyse(rendered,'stem '..n),'No waveform from stem '..n)
         local peak=0
         for _,value in ipairs(shape.peaks) do peak=math.max(peak,value) end
-        if peak<.00001 then silent_count=silent_count+1 end
-        assert(C.save(rendered..'.wave.json',shape))
-        moves[#moves+1]={rendered,target}
-        moves[#moves+1]={rendered..'.wave.json',target..'.wave.json'}
-        local template=job.templates and job.templates[track_index[n]]
-        local staged=job.staged_templates and job.staged_templates[track_index[n]]
-        if template and staged then moves[#moves+1]={staged,template} end
-        local stem_track=r.GetTrack(0,track_index[n]-1)
-        stems[#stems+1]={name=track_names[n],path=target,silent=peak<.00001,peak=peak,
-          folder=stem_track~=nil and r.GetMediaTrackInfo_Value(stem_track,'I_FOLDERDEPTH')==1,
-          index=track_index[n],bpm=job.bpm,template=template}
+        -- A track that stays below -60 dBFS in the rendered range is treated as silent: no stem,
+        -- no track template. Its scratch files carry 'stem_<id>' and are removed below.
+        if peak<SILENT_PEAK then
+          silent_count=silent_count+1
+        else
+          assert(C.save(rendered..'.wave.json',shape))
+          moves[#moves+1]={rendered,target}
+          moves[#moves+1]={rendered..'.wave.json',target..'.wave.json'}
+          local template=job.templates and job.templates[track_index[n]]
+          local staged=job.staged_templates and job.staged_templates[track_index[n]]
+          if template and staged then moves[#moves+1]={staged,template} end
+          stems[#stems+1]={name=track_names[n],path=target,peak=peak,
+            folder=is_folder[n],
+            index=track_index[n],bpm=job.bpm,template=template}
+        end
       end
       local preview,duration,preview_peak
       if job.combined then
         local src=assert(r.PCM_Source_CreateFromFile(preview_source),'No readable master preview')
         duration=r.GetMediaSourceLength(src);r.PCM_Source_Destroy(src)
         assert(duration>0,'Rendered preview is empty')
-        local analyzer=Wave.analyzer(r,preview_source)
-        while coroutine.status(analyzer.co)~='dead' do
-          assert(not cancelled(),'Cancelled')
-          local analysed,why=coroutine.resume(analyzer.co)
-          assert(analysed,'Cannot analyze preview: '..tostring(why))
-        end
-        local shape=assert(analyzer.output,'No waveform from preview')
+        progress('peaks',#track_names,#track_names+1,'Preview')
+        local shape=assert(analyse(preview_source,'preview'),'No waveform from preview')
         preview_peak=0
         for _,value in ipairs(shape.peaks) do preview_peak=math.max(preview_peak,value) end
         assert(preview_peak>0.00001,'Rendered silence. Check MIDI notes, routing, missing media and plugins.')
@@ -435,9 +531,11 @@ function W.run(path,done,opts)
       retire_previous(r,job.output,previous_manifest,keep,job.delete_old==true)
       result({ok=true,stems=stems,output=job.output,signature=job.signature,size=job.size,
         preview=preview,bpm=job.bpm,note=job.note,peak=preview_peak,full=job.combined==true,
-        duration=duration or finish-start,start=start,finish=finish,silent_count=silent_count})
+        duration=duration or finish-start,start=start,finish=finish,silent_count=silent_count,
+        issues=Fix.describe(job.fixes,offline_fx)})
       return
     end
+    assert(not cancelled(),'Cancelled')
     local src=r.PCM_Source_CreateFromFile(job.output)
     assert(src,'Render produced no readable audio')
     local length=r.GetMediaSourceLength(src);r.PCM_Source_Destroy(src)
@@ -469,7 +567,7 @@ function W.run(path,done,opts)
     assert(peak>0.00001,'Rendered silence. Check MIDI notes, routing, missing media and plugins.')
     assert(C.save(job.output..'.wave.json',accumulator:finish()))
     result({ok=true,output=job.output,signature=job.signature,bpm=job.bpm,note=job.note,
-      peak=peak,full=true,duration=length,start=start,finish=finish})
+      peak=peak,full=true,duration=length,start=start,finish=finish,issues=Fix.describe(job.fixes,offline_fx)})
   end
   local function finish(ok,err)
   if not ok then
@@ -480,38 +578,7 @@ function W.run(path,done,opts)
     end
     result({ok=false,error=tostring(err)})
   end
-  -- Save only the job's own project to its scratch file. Before the render project exists
-  -- (early cancel or changed template) nothing is saved: project 0 is the user's project.
-  if own and r.ValidatePtr(own,'ReaProject*') and (not opts.in_tab or (own~=previous and r.EnumProjects(-1)==own)) then
-    r.Main_SaveProjectEx(own,job.folder..'/worker-final.rpp',8)
-  end
-  local function tab_log(text)
-    local f=io.open(job.folder..'/tab.log','ab');if f then f:write(os.date('%H:%M:%S ')..text..'\n');f:close() end
-  end
-  if opts.in_tab then
-    -- Unload the render project (an empty one is clean, so no save question), close its tab,
-    -- go back to the user's project. The close runs only when the active tab is ours, it is
-    -- not the tab that was active before, and it has no unsaved changes; otherwise the tab
-    -- stays open. The user's tabs are never closed.
-    local closed=false
-    if own and own~=previous and r.ValidatePtr(own,'ReaProject*') then
-      r.SelectProjectInstance(own)
-      -- The empty project replaces only our own tab: checked before, never after.
-      if empty_path and r.EnumProjects(-1)==own then r.Main_openProject('noprompt:'..empty_path) end
-      local active=r.EnumProjects(-1)
-      local dirty=r.IsProjectDirty and r.IsProjectDirty(own) or 0
-      local close_name=r.kbd_getTextFromCmd and r.kbd_getTextFromCmd(40860,0) or ''
-      local is_close=close_name:lower():find('close',1,true) and close_name:lower():find('tab',1,true)
-        and not close_name:lower():find('all',1,true)
-      tab_log(('close check: active_is_own=%s dirty=%s action=%q'):format(tostring(active==own),tostring(dirty),close_name))
-      if active==own and dirty==0 and is_close then
-        r.Main_OnCommand(40860,0) -- Close current project tab
-        closed=not r.ValidatePtr(own,'ReaProject*')
-      end
-    end
-    tab_log('tab closed: '..tostring(closed))
-    if previous and r.ValidatePtr(previous,'ReaProject*') then r.SelectProjectInstance(previous) end
-  end
+  if opts.in_tab then close_render_tab() else save_own() end
   if done then r.defer(done)
   elseif opts.in_tab then
     -- Main REAPER: never quit and never open anything in the user's project.
@@ -525,9 +592,21 @@ function W.run(path,done,opts)
   end
   end
   local co=coroutine.create(function() return xpcall(body,debug.traceback) end)
+  local resume_value
   local function step()
-    local alive,a,b=coroutine.resume(co)
+    local value=resume_value;resume_value=nil
+    local alive,a,b=coroutine.resume(co,value)
     if not alive then finish(false,a);return end
+    if coroutine.status(co)=='suspended' and type(a)=='table' and a.analyze then
+      -- Peak analysis on the root stack (GetPeaks fails inside a yielded coroutine), one file
+      -- per defer cycle.
+      r.defer(function()
+        local ok,state=pcall(Wave.analyzer,r,a.analyze)
+        resume_value=ok and state or {error=tostring(state)}
+        step()
+      end)
+      return
+    end
     if coroutine.status(co)=='suspended' then
       local deadline=r.time_precise()+(tonumber(a) or 4)
       local function wait()

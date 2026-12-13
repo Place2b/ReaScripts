@@ -80,10 +80,88 @@ function W.accumulator(rate,duration,bins)
   end
   return a
 end
+-- Amplitude peaks: shades of grey, quiet parts dark, loud parts light (1.12.7).
 function W.amplitude_color(value)
-  if value<.04 then return 0x365dffff elseif value<.12 then return 0xba40ffff
-  elseif value<.25 then return 0x3ce3b8ff elseif value<.5 then return 0x8ce65aff
-  elseif value<.75 then return 0xffd83dff else return 0xf54261ff end
+  local v=math.max(0,math.min(1,value or 0))
+  local g=math.floor(80+170*math.sqrt(v)+.5)
+  return (g<<24)|(g<<16)|(g<<8)|0xff
+end
+-- Peak normalization of a WAV file in place (PCM 16/24/32 bit or 32-bit float, any channel
+-- count). Two passes over the data chunk; everything outside it is copied unchanged, so the
+-- header stays valid. Writes <path>.rfnorm first and replaces the file only after success.
+-- Returns true,gain_db or nil,reason.
+function W.normalize(path,peak_db)
+  local file=io.open(path,'rb');if not file then return nil,'Cannot open the stem file.' end
+  local head=file:read(12)
+  if not head or head:sub(1,4)~='RIFF' or head:sub(9,12)~='WAVE' then file:close();return nil,'Only WAV stems can be normalized.' end
+  local tag_format,bits,align,data_at,data_size
+  while true do
+    local header=file:read(8);if not header or #header<8 then break end
+    local tag=header:sub(1,4);local size=string.unpack('<I4',header,5)
+    if tag=='fmt ' then
+      local fmt=file:read(size)
+      tag_format,align,bits=string.unpack('<I2',fmt,1),string.unpack('<I2',fmt,13),string.unpack('<I2',fmt,15)
+      -- WAVE_FORMAT_EXTENSIBLE: the real format is the first two bytes of the subformat GUID.
+      if tag_format==0xFFFE and #fmt>=26 then tag_format=string.unpack('<I2',fmt,25) end
+      if size%2==1 then file:read(1) end
+    elseif tag=='data' then data_at=file:seek();data_size=size;break
+    else file:seek('cur',size+size%2) end
+  end
+  local code=tag_format==1 and ({[16]='i2',[24]='i3',[32]='i4'})[bits] or tag_format==3 and bits==32 and 'f' or nil
+  if not code or not data_at then file:close();return nil,'Unsupported WAV format.' end
+  local bytes=bits//8
+  local full=tag_format==3 and 1 or 2^(bits-1)
+  local block_values=1024
+  local block=block_values*bytes
+  local unpack_fmt='<'..code:rep(block_values)
+  data_size=data_size-data_size%align
+  -- Pass 1: peak.
+  local peak=0
+  file:seek('set',data_at)
+  local left=data_size
+  while left>0 do
+    local chunk=file:read(math.min(block,left));if not chunk or #chunk==0 then break end
+    left=left-#chunk
+    local values={string.unpack(#chunk==block and unpack_fmt or '<'..code:rep(#chunk//bytes),chunk)}
+    for n=1,#values-1 do local v=values[n];if v<0 then v=-v end;if v>peak then peak=v end end
+  end
+  peak=peak/full
+  if peak<=0 then file:close();return nil,'The stem is silent.' end
+  local gain=10^((peak_db or 0)/20)/peak
+  if math.abs(20*math.log(gain,10))<.05 then file:close();return true,0 end
+  -- Pass 2: copy the header, scale the data, copy the rest.
+  local temp=path..'.rfnorm'
+  local out=io.open(temp,'wb');if not out then file:close();return nil,'Cannot write next to the stem.' end
+  file:seek('set',0)
+  out:write(file:read(data_at))
+  local limit=full-1
+  left=data_size
+  while left>0 do
+    local chunk=file:read(math.min(block,left));if not chunk or #chunk==0 then break end
+    left=left-#chunk
+    local count=#chunk//bytes
+    local fmt=#chunk==block and unpack_fmt or '<'..code:rep(count)
+    local values={string.unpack(fmt,chunk)}
+    values[#values]=nil
+    if code=='f' then
+      for n=1,count do values[n]=values[n]*gain end
+    else
+      for n=1,count do
+        local v=math.floor(values[n]*gain+.5)
+        if v>limit then v=limit elseif v< -full then v=-full end
+        values[n]=math.tointeger(v) or 0
+      end
+    end
+    out:write(string.pack(fmt,table.unpack(values,1,count)))
+  end
+  out:write(file:read('a') or '')
+  file:close();out:close()
+  local backup=path..'.rfnorm_old'
+  os.remove(backup)
+  if not os.rename(path,backup) then os.remove(temp);return nil,'The stem file is in use.' end
+  if not os.rename(temp,path) then os.rename(backup,path);os.remove(temp);return nil,'Cannot replace the stem file.' end
+  os.remove(backup)
+  return true,20*math.log(gain,10)
 end
 -- Read PCM WAV stems directly: newly rendered files often have no REAPER peak cache.
 local function pcm_wave(path)

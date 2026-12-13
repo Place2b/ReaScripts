@@ -1,8 +1,7 @@
 -- Dedicated SWS preview. Never inserts tracks into the user's project.
 local M={}
 function M.new(r)
-  -- repitch: tempo matching changes pitch with speed (B_PPITCH=0) instead of time-stretching.
-  local self={pitch=0,rate=1,volume=1,position=0,repitch=false}
+  local self={pitch=0,rate=1,volume=1,position=0}
   function self:release()
     if self.handle then r.CF_Preview_Stop(self.handle) end
     self.handle=nil
@@ -20,8 +19,7 @@ function M.new(r)
   end
   function self:set(name,value)
     if name=='D_PITCH' then self.pitch=value elseif name=='D_PLAYRATE' then self.rate=value
-    elseif name=='D_VOLUME' then self.volume=value
-    elseif name=='B_PPITCH' then self.repitch=value==0 end
+    elseif name=='D_VOLUME' then self.volume=value end
     if self.handle then r.CF_Preview_SetValue(self.handle,name,value) end
   end
   function self:play(it,at,toggle)
@@ -57,7 +55,7 @@ function M.new(r)
     local pos=math.max(first,math.min(last-.001,at or m.preview_cue or first))
     r.CF_Preview_SetValue(handle,'D_POSITION',pos-first)
     r.CF_Preview_SetValue(handle,'D_PITCH',self.pitch)
-    r.CF_Preview_SetValue(handle,'B_PPITCH',self.repitch and 0 or 1)
+    r.CF_Preview_SetValue(handle,'B_PPITCH',1)
     r.CF_Preview_SetValue(handle,'D_PLAYRATE',self.rate)
     r.CF_Preview_SetValue(handle,'B_LOOP',looping and 1 or 0)
     r.CF_Preview_SetValue(handle,'D_VOLUME',self.volume)

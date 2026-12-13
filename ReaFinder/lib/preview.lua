@@ -30,13 +30,6 @@ function P.open(r,it)
   if not r.OpenMediaExplorer(path,true) then return false,'Media Explorer could not open this file.' end
   return true,'Preview in Media Explorer. Pitch/tempo changes affect preview audio only.'
 end
-function P.mx_command(r,cmd)
-  if not r.JS_Window_OnCommand then return false,'Install js_ReaScriptAPI to control Media Explorer here. Its own controls still work.' end
-  local hwnd=r.OpenMediaExplorer('',false)
-  if not hwnd then return false,'Media Explorer unavailable.' end
-  r.JS_Window_OnCommand(hwnd,cmd)
-  return true
-end
 function P.tuner(r)
   local sec=r.SectionFromUniqueID(0)
   for i=0,100000 do
@@ -75,10 +68,6 @@ function P.root(r,settings)
   end
   return r.GetResourcePath()..'/ReaFinder/Previews'
 end
-function P.stems_root(r,settings)
-  if settings.stems_root and settings.stems_root~='' then return settings.stems_root end
-  return P.root(r,settings)..'/Stems'
-end
 -- Comma- or line-separated track names that get no stem file (case-insensitive).
 P.default_stems_exclude='s-chain A, s-chain B'
 function P.stems_exclude(settings)
@@ -105,8 +94,6 @@ local function write(path,text)
   local ok,why=f:write(text);local closed,cerr=f:close()
   return ok and closed,why or cerr
 end
--- ExecProcess parses argv itself: no shell is used. Reject literal quotes/newlines.
-function P.quote(s) return Platform.quote(s) end
 function P.enqueue(r,data,settings,it,options)
   if P.stems_eligible(it) then return P.enqueue_stems(r,data,settings,it,options) end
   if it.kind=='Action' then return nil,'Actions cannot produce an audio preview.' end
@@ -241,6 +228,7 @@ function P.prune_jobs(r,data,queue,max_days,limit)
   if queue then
     if queue.active and queue.active.folder then used[Platform.normalize(queue.active.folder)]=true end
     for _,job in ipairs(queue.waiting or {}) do if job.folder then used[Platform.normalize(job.folder)]=true end end
+    for _,job in ipairs(queue.finishing or {}) do if job.folder then used[Platform.normalize(job.folder)]=true end end
   end
   local root=Platform.join(data,'jobs')
   local old,n=os.time()-(max_days or 7)*86400,0
