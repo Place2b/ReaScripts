@@ -1,6 +1,7 @@
 -- @description ReaFinder — searchable track templates, FX chains, projects and actions
 -- @version 1.12.6
 -- @author Place2b
+-- @link https://github.com/Place2b/ReaScripts
 -- @about
 --   Browser for track templates, FX chains, projects and actions with audio previews and stems.
 --   Requires ReaImGui 0.10+ and SWS Extension (both available through ReaPack). js_ReaScriptAPI is optional.

@@ -1,7 +1,7 @@
 # CHANGELOG
 
 ## [2026-12-13 14:35] ReaFinder 1.12.6 (ReaPack)
-- Шапка ReaFinder.lua дополнена тегами ReaPack: @provides (p2b_ReaFinder_toggle.lua как отдельный action, lib/*.lua, Images/*.png), @about с зависимостями (ReaImGui 0.10+, SWS, js_ReaScriptAPI по желанию), @changelog. Код не менялся.
+- Шапка ReaFinder.lua дополнена тегами ReaPack: @provides (p2b_ReaFinder_toggle.lua как отдельный action, lib/*.lua, Images/*.png), @about с зависимостями (ReaImGui 0.10+, SWS, js_ReaScriptAPI по желанию), @changelog, @link на github.com/Place2b/ReaScripts. Код не менялся.
 - Из CHANGELOG убраны абсолютные пути с именем пользователя.
 - Backup: bkp/ReaFinder_2026-12-13_14-33_before-reapack.rar
 
