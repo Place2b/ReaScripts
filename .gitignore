@@ -1,0 +1,5 @@
+*.log
+*.rar
+bkp/
+.DS_Store
+Thumbs.db
