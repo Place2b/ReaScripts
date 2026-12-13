@@ -22,8 +22,11 @@ jobs:
         with:
           ruby-version: '3.2'
 
-      - name: Install reapack-index
-        run: gem install reapack-index
+      - name: Install reapack-index and pandoc
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq pandoc
+          gem install reapack-index
 
       - name: Update index.xml
         run: |
